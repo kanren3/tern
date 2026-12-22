@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- On high-refresh displays, page transitions could look choppy after a pause, especially when using Back on Android
+
 ## 1.0.2
 
 ### Breaking Changes

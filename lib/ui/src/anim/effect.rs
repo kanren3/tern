@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::{
-	AnimClass, AnimPlayState, FramePolicy, grid_after, grid_ceil, grid_floor,
+	AnimClass, AnimPlayState, FramePolicy, Pace, grid_after, grid_ceil, grid_floor,
 	timing::{Direction, Fill, Timing},
 };
 use crate::{
@@ -129,6 +129,8 @@ pub struct Effect {
 	/// Document time it was created at: a motion cap leaves it alone for
 	/// its first [`super::MOTION_CAP_GRACE_MS`] ([`Self::cap_at`]).
 	pub born:       f64,
+	/// Document time used for the last overlay, independent of local seeks.
+	pub sampled_at: f64,
 }
 
 impl Effect {
@@ -149,6 +151,7 @@ impl Effect {
 			scroll: None,
 			reduced: false,
 			born: now,
+			sampled_at: now,
 		}
 	}
 
@@ -253,21 +256,23 @@ impl Effect {
 		}
 	}
 
-	/// The rate (Hz) `policy` samples the effect at: its class's
-	/// [`FramePolicy::pace`] for an endless effect, and for a finite one while
-	/// the user gives no input ([`FramePolicy::interacting`]) unless opted
-	/// into [`crate::Document::set_display_rate_animations`]: a value easing
-	/// to what the app's data set (a meter's color as a sample comes in) is
-	/// ambient, and sampled every frame a few of them keep a fast display at
-	/// its full rate. `None`: every frame.
-	fn pace_hz(&self, policy: FramePolicy, cap: u16) -> Option<f64> {
-		let uncapped = if !self.timing.iterations.is_infinite()
+	/// Sampling rate in Hz (`None`: every frame). A finite move, such as a
+	/// page sliding back into view, can start without a recent input event.
+	/// A capped subtree keeps its ambient pace even during the grace
+	/// period before its stricter cap takes effect.
+	fn pace_hz(&self, now: f64, policy: FramePolicy, cap: u16) -> Option<f64> {
+		let finite = !self.timing.iterations.is_infinite();
+		let uncapped = if finite
 			&& (policy.interacting || matches!(self.kind, Kind::Css { display_rate: true, .. }))
 		{
 			None
 		} else {
-			policy.hz(self.class())
+			match (self.class(), policy.pace, cap) {
+				(AnimClass::Motion, Pace::Ambient, 0) if finite => policy.max_hz.map(f64::from),
+				(class, ..) => policy.hz(class),
+			}
 		};
+		let cap = self.cap_at(now, cap);
 		if cap == 0 {
 			uncapped
 		} else {
@@ -282,14 +287,12 @@ impl Effect {
 	/// next one), [`PAST_JUMP_MS`] past it so a `steps()` jump on the tick
 	/// shows, and never before the effect's start.
 	pub fn sample_time(&self, now: f64, policy: FramePolicy, cap: u16) -> f64 {
-		let cap = self.cap_at(now, cap);
-		match self.pace_hz(policy, cap) {
-			// Leaving the grace never steps back past the frames it showed
-			// (`born + MOTION_CAP_GRACE_MS` is at most `now` once capped).
-			Some(hz) if cap != 0 => (grid_floor(now, hz) + PAST_JUMP_MS)
+		match self.pace_hz(now, policy, cap) {
+			// A slower grid can fall behind the last sample. Hold that
+			// sample until the grid catches up, unless time itself rewinds.
+			Some(hz) => (grid_floor(now, hz) + PAST_JUMP_MS)
 				.max(self.start)
-				.max(self.born + super::MOTION_CAP_GRACE_MS),
-			Some(hz) => (grid_floor(now, hz) + PAST_JUMP_MS).max(self.start),
+				.max(self.sampled_at.min(now)),
 			None => now,
 		}
 	}
@@ -313,18 +316,18 @@ impl Effect {
 	/// shows on which its sample can differ: the next tick while its value
 	/// moves, the tick a plateau ends on (rounded up) while it holds still.
 	pub fn next_change(&self, now: f64, policy: FramePolicy, cap: u16) -> f64 {
-		let cap = self.cap_at(now, cap);
 		if self.pending != 0 {
+			let cap = self.cap_at(now, cap);
 			return if cap == 0 {
 				now
 			} else {
 				grid_after(now, f64::from(cap))
 			};
 		}
-		let Some(hz) = self.pace_hz(policy, cap) else {
+		let Some(hz) = self.pace_hz(now, policy, cap) else {
 			return self.change_after(now);
 		};
-		let at = (grid_floor(now, hz) + PAST_JUMP_MS).max(self.start);
+		let at = self.sampled_at;
 		let next = grid_after(now, hz);
 		let change = self.change_after(at);
 		if change <= at {
@@ -581,7 +584,7 @@ fn hold_until(frames: &[Frame], p: f64, forwards: bool, past: f64) -> f64 {
 	p
 }
 
-/// Samples `effects` (in composite order) at `now` into `out`, a
+/// Samples `effects` (in composite order) at their sample times into `out`, a
 /// property-sorted overlay; neutral keyframes see `base` overridden by lower
 /// effects.
 ///
@@ -589,17 +592,8 @@ fn hold_until(frames: &[Frame], p: f64, forwards: bool, past: f64) -> f64 {
 /// element's zoom multiplies like the cascade's: they are sampled against the
 /// unzoomed underlying value and the result is zoomed. Transitions run
 /// between computed (already zoomed) values.
-///
-/// Each effect is sampled at its [`Effect::sample_time`] under `policy`.
-pub fn sample(
-	effects: &[Effect],
-	base: &ComputedStyle,
-	now: f64,
-	policy: FramePolicy,
-	cap: u16,
-	out: &mut Vec<(Property, Value)>,
-) {
-	sample_with(effects, base, out, |effect| effect.progress(effect.sample_time(now, policy, cap)));
+pub fn sample(effects: &[Effect], base: &ComputedStyle, out: &mut Vec<(Property, Value)>) {
+	sample_with(effects, base, out, |effect| effect.progress(effect.sampled_at));
 }
 
 /// Samples a document seek before its running effects finish: each gets the

@@ -1120,7 +1120,7 @@ fn paced_documents_leave_finite_transitions_answering_input_smooth() {
 }
 
 #[test]
-fn finite_transitions_away_from_input_follow_the_pace() {
+fn idle_transitions_pace_repaints_but_sample_motion_every_frame() {
 	let sheet = ".t{opacity:0;width:0;transition:opacity 1s ease-in-out,width 1s ease-in-out}
 		 .t.fade{opacity:1}.t.grow{width:100px}";
 	let (mut doc, nodes) = doc_with(sheet, &["t"]);
@@ -1143,11 +1143,77 @@ fn finite_transitions_away_from_input_follow_the_pace() {
 
 	doc.add_class(nodes[0], "grow");
 	doc.update(1210.0);
-	assert!(!doc.update(1310.0), "motion between ticks holds");
-	assert_eq!(doc.wake, Some(79_000.0 / 60.0), "woken on the next 60 Hz tick");
+	doc.update(1300.0);
 	let before = width(&doc);
-	doc.update(79_000.0 / 60.0);
-	assert_ne!(width(&doc), before, "the next tick moves it on");
+	assert!(doc.update(1308.0), "a move asks for the next refresh even after idle");
+	assert_ne!(width(&doc), before, "motion advances between 60 Hz ticks");
+}
+
+#[test]
+fn a_page_slide_after_idle_keeps_its_fade_in_step_and_respects_limits() {
+	let sheet = "@keyframes slide{from{transform:translateX(-16px);opacity:0}
+		to{transform:translateX(0);opacity:1}}.page{animation:slide 1s linear}";
+	let limited = FramePolicy { max_hz: Some(30), ..paced(Pace::Ambient) };
+	for (policy, every_frame) in
+		[(paced(Pace::Ambient), true), (paced(Pace::Saving), false), (limited, false)]
+	{
+		let (mut doc, nodes) = doc_with(sheet, &["page"]);
+		doc.set_frame_policy(policy);
+		doc.update(0.0);
+		doc.update(100.0);
+		let before = computed_opacity(&doc, nodes[0]);
+		let next = doc.update(108.0);
+		assert_eq!(next, every_frame, "{policy:?}");
+		if !every_frame {
+			assert_eq!(computed_opacity(&doc, nodes[0]), before);
+			doc.update(4000.0 / 30.0);
+		}
+		assert_ne!(computed_opacity(&doc, nodes[0]), before);
+		doc.update(1100.0);
+		assert!(!doc.animating());
+	}
+}
+
+#[test]
+fn entering_power_saving_holds_a_slide_until_the_next_tick() {
+	let (mut doc, nodes) = doc_with(
+		"@keyframes slide{from{transform:translateX(-16px);opacity:0}
+		to{transform:translateX(0);opacity:1}}.page{animation:slide 1s linear}",
+		&["page"],
+	);
+	doc.set_frame_policy(paced(Pace::Ambient));
+	doc.update(0.0);
+	doc.update(110.0);
+	let shown = computed_opacity(&doc, nodes[0]);
+	assert_close(shown, 0.11);
+	doc.set_frame_policy(paced(Pace::Saving));
+	assert!(!doc.update(126.67));
+	assert_eq!(computed_opacity(&doc, nodes[0]), shown);
+	doc.update(4000.0 / 30.0);
+	assert_close(computed_opacity(&doc, nodes[0]), 0.1333);
+}
+
+#[test]
+fn recurring_meter_transitions_in_a_capped_subtree_keep_the_ambient_pace() {
+	let (mut doc, nodes) =
+		doc_with(".bar{width:0;transition:width 400ms linear}.bar.full{width:100px}", &["bar"]);
+	let bar = nodes[0];
+	let width = |doc: &Document| doc.node(bar).style.computed.get(P::Width).clone();
+	doc.set_frame_policy(paced(Pace::Ambient));
+	doc.set_motion_cap(doc.body(), Some(30));
+	doc.update(0.0);
+	for second in 1..=4 {
+		let start = f64::from(second) * 1000.0;
+		doc.toggle_class(bar, "full", second % 2 == 1);
+		doc.update(start);
+		doc.update(start + 100.0);
+		let shown = width(&doc);
+		assert!(!doc.update(start + 108.0));
+		assert_eq!(width(&doc), shown, "no extra sample on a 120 Hz display");
+		doc.update(start + 120.0);
+		assert_ne!(width(&doc), shown, "the grace still allows the next 60 Hz tick");
+		doc.update(start + 500.0);
+	}
 }
 
 #[test]

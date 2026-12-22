@@ -15,12 +15,11 @@
 //!
 //! The engine paces frames, so stylesheets author smooth easings: an effect
 //! whose values hold still (a delay, a flat keyframe stretch, a `steps()`
-//! plateau) wakes the document at its next change instead of every frame,
-//! and the [`FramePolicy`] samples endless effects, and finite ones while the
-//! user gives no input, on its pace's grid: repaint-only ones (opacity,
-//! colors, shadows, filters) at a slower rate than motion, both slower while
-//! the machine saves power. Finite effects answering input run at the
-//! display's rate.
+//! plateau) wakes the document at its next change instead of every frame.
+//! The [`FramePolicy`] paces endless effects and idle repaints (opacity,
+//! colors, shadows, filters). Uncapped finite motion follows the display
+//! even after idle, unless the machine saves power. Finite effects answering
+//! input run at the display's rate.
 //!
 //! Under reduced motion ([`Document::reduced_motion`]) motion is gentler,
 //! never gone, with no per-sheet rules needed:
@@ -103,11 +102,11 @@ pub struct FramePolicy {
 	pub beat:        Option<Duration>,
 	/// How often endless animations (CSS and [`Document::animate`]) sample:
 	/// each at the rate its [`Pace`] gives its [`AnimClass`], on that rate's
-	/// grid of document time, holding still (no frame) in between. Finite
-	/// animations and transitions do too while the user gives no input
-	/// ([`Self::interacting`]), except for
-	/// [`Document::set_display_rate_animations`]. Otherwise they sample every
-	/// frame. Painters that wake on their own clock
+	/// grid of document time, holding still (no frame) in between. Without
+	/// recent input ([`Self::interacting`]), finite repaints follow the grid
+	/// too, as does finite motion under [`Pace::Saving`] or in a capped
+	/// subtree, unless opted into [`Document::set_display_rate_animations`].
+	/// Painters on their own clock
 	/// ([`crate::PaintCx::request_frame_at`]) wake on the motion grid. Changing
 	/// it re-paces running animations at their next sample without restarting
 	/// them. Drivers set it every frame ([`Pace::of`]); the default is
@@ -1941,14 +1940,14 @@ fn refresh_with_clock(
 		let mut i = 0;
 		while i < effects.len() {
 			let effect = &mut effects[i];
+			effect.sampled_at = effect.sample_time(now, sample_policy, sample_cap);
 			let end = effect.timing.end_time();
-			if !effect.running()
-				|| effect.local(if sample_cap == 0 {
-					now
-				} else {
-					effect.sample_time(now, policy, cap)
-				}) < end
-			{
+			let finish_at = if sample_cap == 0 {
+				now
+			} else {
+				effect.sampled_at
+			};
+			if !effect.running() || effect.local(finish_at) < end {
 				i += 1;
 				continue;
 			}
@@ -2029,7 +2028,7 @@ fn refresh_with_clock(
 	play.still = DVec2::new(now, next.unwrap_or(now));
 	let mut scratch = std::mem::take(&mut state.scratch);
 	scratch.clear();
-	effect::sample(&play.effects, base, now, sample_policy, sample_cap, &mut scratch);
+	effect::sample(&play.effects, base, &mut scratch);
 	let changed = scratch != play.overlay;
 	if changed {
 		std::mem::swap(&mut scratch, &mut play.overlay);
