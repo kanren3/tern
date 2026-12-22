@@ -767,7 +767,8 @@ impl Document {
 				let now = self.now;
 				let cap = n.anim.effective_cap;
 				if cap == 0 || play.effects.iter().any(|e| e.cap_at(now, cap) == 0) {
-					play.still = DVec2::ZERO;
+					// Invalidate the hold, not the last frame's document time.
+					play.still.y = play.still.x;
 				} else {
 					play.still.y = grid_ceil(now, f64::from(cap));
 				}
@@ -1936,11 +1937,12 @@ fn refresh_with_clock(
 		policy
 	};
 
+	let last_frame = anim.still().x;
 	if let Some(effects) = anim.held_effects() {
 		let mut i = 0;
 		while i < effects.len() {
 			let effect = &mut effects[i];
-			effect.sampled_at = effect.sample_time(now, sample_policy, sample_cap);
+			effect.sampled_at = effect.sample_time(now, last_frame, sample_policy, sample_cap);
 			let end = effect.timing.end_time();
 			let finish_at = if sample_cap == 0 {
 				now

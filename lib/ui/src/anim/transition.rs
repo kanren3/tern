@@ -142,11 +142,12 @@ pub fn update(
 	policy: FramePolicy,
 ) {
 	let cap = anim.effective_cap;
+	let last_frame = anim.still().x;
 	let sample = |effect: &Effect| {
 		if cap == 0 {
 			now
 		} else {
-			effect.sample_time(now, policy, cap)
+			effect.sample_time(now, last_frame, policy, cap)
 		}
 	};
 	let reduce = |mut effect: Effect| {

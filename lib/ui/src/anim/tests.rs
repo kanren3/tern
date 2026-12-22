@@ -445,6 +445,26 @@ fn waapi_even_offsets_pause_seek_and_finish() {
 }
 
 #[test]
+fn a_paced_seek_does_not_reuse_a_future_start() {
+	let mut h = Harness::new("");
+	h.restyle(style(&[]));
+	h.doc.set_frame_policy(paced(Pace::Ambient));
+	let id = h.animate(vec![opacity_frame(0.0), opacity_frame(1.0)], Timing {
+		duration: 1000.0,
+		..Timing::default()
+	});
+	h.doc.anim_seek(id, -500.0);
+	assert_eq!(h.doc.anim_current_time(id), Some(-500.0));
+	assert_eq!(h.opacity(), None, "no backwards fill before the staggered start");
+	h.doc.anim_seek(id, 100.0);
+	assert_eq!(h.doc.anim_current_time(id), Some(100.0));
+	assert_close(h.opacity(), 0.1);
+	h.at(110.0);
+	h.doc.anim_seek(id, 100.0);
+	assert_close(h.opacity(), 0.1);
+}
+
+#[test]
 fn cancel_then_restart_between_ticks_preserves_sparse_offsets_and_finish() {
 	let mut h = Harness::new("");
 	h.restyle(style(&[(P::Opacity, "1")]));
@@ -1022,6 +1042,38 @@ fn a_motion_cap_paces_new_motion_only_after_its_grace() {
 }
 
 #[test]
+fn a_transition_ends_at_the_off_grid_motion_cap_grace_boundary() {
+	let sheet = ".t{opacity:0;transition:opacity 3s linear}.t.on{opacity:1}.other{color:red}";
+	for (pace, restyle) in [(Pace::Full, false), (Pace::Ambient, false), (Pace::Ambient, true)] {
+		let (mut doc, nodes) = doc_with(sheet, &["t"]);
+		let node = nodes[0];
+		doc.set_frame_policy(paced(pace));
+		doc.set_motion_cap(doc.body(), Some(30));
+		doc.on(node, crate::EventKind::TransitionEnd, |_, event| {
+			assert_eq!(event.property, Some(P::Opacity));
+		});
+		doc.update(0.0);
+		doc.add_class(node, "on");
+		doc.update(10.0);
+		doc.update(3009.0);
+		assert!(computed_opacity(&doc, node).is_some_and(|opacity| opacity < 1.0));
+		assert!(!doc.dispatch_pending());
+		if pace == Pace::Ambient {
+			assert_eq!(doc.wake, Some(3010.0));
+		}
+		if restyle {
+			doc.set_time(3010.0);
+			doc.add_class(node, "other");
+			doc.flush();
+		} else {
+			doc.update(3010.0);
+		}
+		assert_eq!(computed_opacity(&doc, node), Some(1.0));
+		assert!(doc.dispatch_pending(), "transitionend must not wait for the next 30 Hz tick");
+	}
+}
+
+#[test]
 fn grid_cap_uses_divisors_of_sixty() {
 	for (fps, cap) in
 		[(120, None), (60, None), (59, Some(30)), (30, Some(30)), (7, Some(6)), (0, None)]
@@ -1149,26 +1201,42 @@ fn idle_transitions_pace_repaints_but_sample_motion_every_frame() {
 	assert_ne!(width(&doc), before, "motion advances between 60 Hz ticks");
 }
 
+const SLIDE: &str = "@keyframes slide{from{transform:translateX(-16px);opacity:0}
+	to{transform:translateX(0);opacity:1}}.page{animation:slide 1s linear}
+	.stepped{animation:slide 1s steps(60) infinite}";
+
+#[track_caller]
+fn assert_slide(doc: &Document, node: NodeId, progress: f32) {
+	assert_close(computed_opacity(doc, node), progress);
+	let Value::Transforms(list) = doc.node(node).style.computed.get(P::Transform) else {
+		panic!("missing slide transform");
+	};
+	let matrix = css::transform_matrix(list, &css::LengthContext::default(), 100.0, 100.0);
+	let x = matrix.w_axis.x;
+	let expected = -16.0 * (1.0 - progress);
+	assert!((x - expected).abs() < 1e-3, "expected {expected}, got {x}");
+}
+
 #[test]
 fn a_page_slide_after_idle_keeps_its_fade_in_step_and_respects_limits() {
-	let sheet = "@keyframes slide{from{transform:translateX(-16px);opacity:0}
-		to{transform:translateX(0);opacity:1}}.page{animation:slide 1s linear}";
 	let limited = FramePolicy { max_hz: Some(30), ..paced(Pace::Ambient) };
 	for (policy, every_frame) in
 		[(paced(Pace::Ambient), true), (paced(Pace::Saving), false), (limited, false)]
 	{
-		let (mut doc, nodes) = doc_with(sheet, &["page"]);
+		let (mut doc, nodes) = doc_with(SLIDE, &["page"]);
 		doc.set_frame_policy(policy);
 		doc.update(0.0);
 		doc.update(100.0);
-		let before = computed_opacity(&doc, nodes[0]);
+		assert_slide(&doc, nodes[0], 0.1);
 		let next = doc.update(108.0);
 		assert_eq!(next, every_frame, "{policy:?}");
-		if !every_frame {
-			assert_eq!(computed_opacity(&doc, nodes[0]), before);
+		if every_frame {
+			assert_slide(&doc, nodes[0], 0.108);
+		} else {
+			assert_slide(&doc, nodes[0], 0.1);
 			doc.update(4000.0 / 30.0);
+			assert_slide(&doc, nodes[0], 4.0 / 30.0);
 		}
-		assert_ne!(computed_opacity(&doc, nodes[0]), before);
 		doc.update(1100.0);
 		assert!(!doc.animating());
 	}
@@ -1176,21 +1244,33 @@ fn a_page_slide_after_idle_keeps_its_fade_in_step_and_respects_limits() {
 
 #[test]
 fn entering_power_saving_holds_a_slide_until_the_next_tick() {
-	let (mut doc, nodes) = doc_with(
-		"@keyframes slide{from{transform:translateX(-16px);opacity:0}
-		to{transform:translateX(0);opacity:1}}.page{animation:slide 1s linear}",
-		&["page"],
-	);
+	let (mut doc, nodes) = doc_with(SLIDE, &["page"]);
 	doc.set_frame_policy(paced(Pace::Ambient));
 	doc.update(0.0);
 	doc.update(110.0);
-	let shown = computed_opacity(&doc, nodes[0]);
-	assert_close(shown, 0.11);
+	assert_slide(&doc, nodes[0], 0.11);
 	doc.set_frame_policy(paced(Pace::Saving));
 	assert!(!doc.update(126.67));
-	assert_eq!(computed_opacity(&doc, nodes[0]), shown);
+	assert_slide(&doc, nodes[0], 0.11);
 	doc.update(4000.0 / 30.0);
-	assert_close(computed_opacity(&doc, nodes[0]), 0.1333);
+	assert_slide(&doc, nodes[0], 4.0 / 30.0);
+}
+
+#[test]
+fn a_slower_grid_preserves_an_early_step_unless_the_clock_rewinds() {
+	let (mut doc, nodes) = doc_with(SLIDE, &["stepped"]);
+	doc.set_frame_policy(paced(Pace::Ambient));
+	doc.update(0.0);
+	doc.update(16.663);
+	assert_slide(&doc, nodes[0], 1.0 / 60.0);
+	doc.set_frame_policy(paced(Pace::Saving));
+	doc.update(16.664);
+	assert_slide(&doc, nodes[0], 1.0 / 60.0);
+	doc.update(1000.0 / 30.0);
+	assert_slide(&doc, nodes[0], 2.0 / 60.0);
+	doc.set_frame_policy(paced(Pace::Ambient));
+	doc.update(8.0);
+	assert_slide(&doc, nodes[0], 0.0);
 }
 
 #[test]

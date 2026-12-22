@@ -129,7 +129,7 @@ pub struct Effect {
 	/// Document time it was created at: a motion cap leaves it alone for
 	/// its first [`super::MOTION_CAP_GRACE_MS`] ([`Self::cap_at`]).
 	pub born:       f64,
-	/// Document time used for the last overlay, independent of local seeks.
+	/// Document time used for the last overlay, reset on seek.
 	pub sampled_at: f64,
 }
 
@@ -285,16 +285,29 @@ impl Effect {
 	/// `now`, or for a paced effect ([`Self::pace_hz`]) the tick of its grid
 	/// the frame falls in (a frame `DUE_SLACK_MS` early counts as on the
 	/// next one), [`PAST_JUMP_MS`] past it so a `steps()` jump on the tick
-	/// shows, and never before the effect's start.
-	pub fn sample_time(&self, now: f64, policy: FramePolicy, cap: u16) -> f64 {
-		match self.pace_hz(now, policy, cap) {
-			// A slower grid can fall behind the last sample. Hold that
-			// sample until the grid catches up, unless time itself rewinds.
-			Some(hz) => (grid_floor(now, hz) + PAST_JUMP_MS)
-				.max(self.start)
-				.max(self.sampled_at.min(now)),
-			None => now,
+	/// shows. A negative seek can put the start in the future.
+	pub fn sample_time(&self, now: f64, last_frame: f64, policy: FramePolicy, cap: u16) -> f64 {
+		if now < self.start {
+			return now;
 		}
+		let Some(hz) = self.pace_hz(now, policy, cap) else {
+			return now;
+		};
+		let mut at = (grid_floor(now, hz) + PAST_JUMP_MS).max(self.start);
+		// Finish at the grace boundary even if it falls between ticks.
+		if self.cap_at(now, cap) != 0 {
+			at = at.max(self.grace_end());
+		}
+		// An early tick can already have shown a steps() jump just past `now`.
+		// Only a rewind of the document clock may undo it.
+		if now >= last_frame {
+			at = at.max(self.sampled_at);
+		}
+		at
+	}
+
+	fn grace_end(&self) -> f64 {
+		self.born + super::MOTION_CAP_GRACE_MS
 	}
 
 	/// The subtree motion cap that applies to the effect at `now`: none
@@ -303,7 +316,7 @@ impl Effect {
 	/// into view) plays at the rate it would uncapped, and only motion that
 	/// keeps going is paced.
 	pub(super) fn cap_at(&self, now: f64, cap: u16) -> u16 {
-		if cap != 0 && now - self.born < super::MOTION_CAP_GRACE_MS {
+		if cap != 0 && now < self.grace_end() {
 			0
 		} else {
 			cap
@@ -328,14 +341,21 @@ impl Effect {
 			return self.change_after(now);
 		};
 		let at = self.sampled_at;
-		let next = grid_after(now, hz);
+		let mut next = grid_after(now, hz);
 		let change = self.change_after(at);
-		if change <= at {
-			return next;
+		if change > at {
+			// The first tick whose sample reaches the end of the plateau.
+			next = grid_ceil(change - PAST_JUMP_MS, hz).max(next);
 		}
-		// The first tick whose sample (`PAST_JUMP_MS` past it) reaches the
-		// change, with the same slack for floating point.
-		grid_ceil(change - PAST_JUMP_MS, hz).max(next)
+		// The cap handoff can advance the sample between ticks. Don't wake
+		// for it if a delay or plateau lasts past the boundary.
+		if cap != 0 {
+			let grace = self.grace_end();
+			if now < grace && change <= grace + PAST_JUMP_MS {
+				next = next.min(grace);
+			}
+		}
+		next
 	}
 
 	/// Timeline time of the effect's next value change after `now`: until
@@ -455,6 +475,7 @@ impl Effect {
 
 	/// Sets the local time, keeping the paused state.
 	pub fn seek(&mut self, now: f64, t: f64) {
+		self.sampled_at = now;
 		if self.paused {
 			self.hold = Some(t);
 		} else {
